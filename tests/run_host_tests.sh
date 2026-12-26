@@ -144,8 +144,20 @@ const char *curl_multi_strerror(CURLMcode);
 #define CURLOPT_CAINFO 15
 #define CURLOPT_SSL_VERIFYPEER 16
 #define CURLOPT_SSL_VERIFYHOST 17
+#define CURLOPT_HTTPAUTH 18
+#define CURLOPT_USERNAME 19
+#define CURLOPT_PASSWORD 20
+#define CURLOPT_HTTPHEADER 21
+struct curl_slist { char *data; struct curl_slist *next; };
+struct curl_slist *curl_slist_append(struct curl_slist *, const char *);
+void curl_slist_free_all(struct curl_slist *);
+#define CURLAUTH_BASIC (1UL << 0)
+#define CURLAUTH_DIGEST (1UL << 1)
 #define CURLINFO_RESPONSE_CODE 100
 #define CURLINFO_EFFECTIVE_URL 101
+#define CURLINFO_REDIRECT_URL 102
+#define CURLINFO_CONTENT_TYPE 103
+#define CURLINFO_HTTPAUTH_AVAIL 104
 #define CURLVERSION_NOW 0
 #define CURL_VERSION_SSL (1<<2)
 typedef struct {
@@ -201,6 +213,22 @@ echo "== unit tests (catalogs: saved OPDS catalog list) =="
 "${OUT}/test_catalogs"
 
 echo
+echo "== unit tests (auth: OPDS server logins) =="
+# shellcheck disable=SC2086
+"${CC}" ${WARN} ${SAN} -I"${ROOT}/src" \
+    "${ROOT}/src/auth.c" "${ROOT}/tests/test_auth.c" \
+    -o "${OUT}/test_auth"
+"${OUT}/test_auth"
+
+echo
+echo "== unit tests (headers: custom HTTP headers) =="
+# shellcheck disable=SC2086
+"${CC}" ${WARN} ${SAN} -I"${ROOT}/src" \
+    "${ROOT}/src/auth.c" "${ROOT}/src/headers.c" "${ROOT}/tests/test_headers.c" \
+    -o "${OUT}/test_headers"
+"${OUT}/test_headers"
+
+echo
 echo "== unit tests (firmware library scanner supervisor) =="
 # Run an actual child process with a fake scanner; no device or InkView needed.
 # shellcheck disable=SC2086
@@ -216,7 +244,7 @@ echo "== unit tests (download: book transfer against stub curl) =="
 # shellcheck disable=SC2086
 "${CC}" ${WARN} ${SAN} -Dclock_gettime=dl_test_clock_gettime -I"${ROOT}/src" -I"${INC}" \
     -Dfwrite=dl_test_fwrite -Dfclose=dl_test_fclose -Drename=dl_test_rename \
-    "${ROOT}/src/download.c" "${ROOT}/src/http.c" "${ROOT}/src/library.c" \
+    "${ROOT}/src/download.c" "${ROOT}/src/http.c" "${ROOT}/src/auth.c" "${ROOT}/src/headers.c" "${ROOT}/src/library.c" \
     "${ROOT}/src/library_scan.c" "${ROOT}/src/config.c" "${ROOT}/src/net.c" \
     "${ROOT}/tests/test_download.c" \
     -o "${OUT}/test_download"
@@ -230,8 +258,10 @@ echo "== integration smoke (full app, stub InkView+curl) =="
 # shellcheck disable=SC2086
 "${CC}" ${WARN} ${SAN} -I"${ROOT}/src" -I"${INC}" \
     "${ROOT}/src/app.c" \
+    "${ROOT}/src/auth.c" \
     "${ROOT}/src/catalogs.c" \
     "${ROOT}/src/config.c" \
+    "${ROOT}/src/headers.c" \
     "${ROOT}/src/http.c" \
     "${ROOT}/src/library.c" \
     "${ROOT}/src/library_scan.c" \

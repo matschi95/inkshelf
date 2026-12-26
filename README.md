@@ -123,6 +123,50 @@ so long addresses can also be pasted in over USB. Browse the catalog, tap the fi
 **Menu** to search. Open a book and confirm to download it straight into the
 native PocketBook library.
 
+#### Catalogs with a login
+
+If the server asks for a user name and password (HTTP Basic or Digest authentication, as
+used by Grimmory, Calibre-Web and others), a login screen appears: press OK or
+tap, then enter both. Once the login has worked it is saved and used for
+everything on that server, including search and downloads. Links to other servers
+never receive it. Removing the saved catalog also removes its login.
+
+For [Grimmory](https://github.com/grimmory-tools/grimmory), enable the OPDS
+server in its settings, create an OPDS user there, and open
+`https://<your-server>/api/v1/opds` as a custom URL. The login is that of the
+OPDS user, not of your Grimmory account.
+
+Two things to know before you type a password:
+
+- **It is stored in plain text** on the reader, in
+  `/mnt/ext1/system/config/inkshelf-logins.txt`. Use a password you do not use
+  anywhere else.
+- **inkshelf does not verify the server's certificate** (see
+  [A note on HTTPS / TLS](BUILDING.md#a-note-on-https--tls)). HTTPS keeps the
+  password from being read in passing, but not from someone who controls the
+  network and poses as your server. Over plain `http://` anyone on the network
+  can read it.
+
+#### Custom HTTP headers
+
+An access proxy in front of the server (Pangolin, Cloudflare Access and similar)
+may only let requests through that carry a secret header. Create the text file
+`system/config/inkshelf-headers.txt` in the reader's internal storage over USB
+(`system` may be a hidden folder), with the server and one header per line:
+
+```
+https://books.example.com  P-Access-Token-Id: <token id>
+https://books.example.com  P-Access-Token: <token>
+```
+
+The example is a Pangolin
+[access token](https://docs.pangolin.net/manage/access-control/links). Only
+requests to exactly that server carry the headers, on every feed, search and
+download; a redirect or link to another server does not. They work together with
+a login. Lines starting with `#` are ignored. Like the login, the file is plain
+text and the server's certificate is not verified, so give the token no more
+access than it needs.
+
 ### WiFi Book Drop
 
 1. Make sure the reader is on WiFi, then open **WiFi Book Drop**. inkshelf
