@@ -186,14 +186,17 @@ static void *nss_slot(void)
     if (!mkdtemp(dir)) return NULL;
     snprintf(g_db_dir, sizeof g_db_dir, "%s", dir);
     g_db_owner = getpid();
-    atexit(nss_remove_db);
+    static int at_exit;
+    if (!at_exit) at_exit = atexit(nss_remove_db) == 0;
 
     char spec[160];
     snprintf(spec, sizeof spec,
              "configDir='sql:%s' tokenDescription='inkshelf'", dir);
     void *s = nss.OpenUserDB(spec);
-    if (!s) return NULL;
-    if (nss.NeedUserInit(s) && nss.InitPin(s, "", "") != 0) return NULL;
+    if (!s || (nss.NeedUserInit(s) && nss.InitPin(s, "", "") != 0)) {
+        nss_remove_db();        /* the next try makes a new one */
+        return NULL;
+    }
 
     /* Decryption is off by default. The CIPHER_FAMILYID_PKCS12 suites: RC2,
      * RC4, DES, 3DES, and AES with 128, 192 and 256 bits. */
