@@ -17,6 +17,7 @@
 #include <curl/curl.h>
 
 #include "auth.h"
+#include "headers.h"
 #include "http.h"
 #include "net.h"
 
@@ -139,7 +140,14 @@ void http_apply_tls(CURL *curl)
     curl_easy_setopt(curl, CURLOPT_SSL_VERIFYHOST, 0L);
 }
 
-int http_set_url(CURL *curl, const char *url)
+static void add_header(const char *header, void *ud)
+{
+    struct curl_slist **list = ud;
+    struct curl_slist *l = curl_slist_append(*list, header);
+    if (l) *list = l;
+}
+
+int http_set_url(CURL *curl, const char *url, struct curl_slist **headers)
 {
     /* curl can follow redirects by itself, but which options it then drops for
      * another server depends on its version. Following them here means every
@@ -152,10 +160,19 @@ int http_set_url(CURL *curl, const char *url)
     curl_easy_setopt(curl, CURLOPT_HTTPAUTH, (long)CURLAUTH_BASIC);
     curl_easy_setopt(curl, CURLOPT_USERNAME, login ? user : NULL);
     curl_easy_setopt(curl, CURLOPT_PASSWORD, login ? pass : NULL);
+
+    /* curl keeps using the list, so the old one goes only after the switch. */
+    struct curl_slist *list = NULL;
+    int n = headers_each(url, add_header, &list);
+    curl_easy_setopt(curl, CURLOPT_HTTPHEADER, list);
+    curl_slist_free_all(*headers);
+    *headers = list;
+    if (n) http_log("  %d custom header(s)", n);
     return 0;
 }
 
-int http_follow_redirect(CURL *curl, int *hops, char *err, size_t errsz)
+int http_follow_redirect(CURL *curl, struct curl_slist **headers, int *hops,
+                         char *err, size_t errsz)
 {
     long status = 0;
     char *to = NULL;
@@ -174,7 +191,7 @@ int http_follow_redirect(CURL *curl, int *hops, char *err, size_t errsz)
     }
     /* `to` belongs to the handle: copy it before changing the handle. */
     char *url = strdup(to);
-    int rc = url ? http_set_url(curl, url) : -1;
+    int rc = url ? http_set_url(curl, url, headers) : -1;
     free(url);
     if (rc != 0) {
         set_err(err, errsz, "out of memory");
@@ -261,6 +278,7 @@ int http_get_mem(const char *url, char **out_buf, size_t *out_len,
     }
 
     membuf m = {0};
+    struct curl_slist *headers = NULL;
     char curlerr[CURL_ERROR_SIZE] = {0};
 
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, write_cb);
@@ -272,27 +290,28 @@ int http_get_mem(const char *url, char **out_buf, size_t *out_len,
     curl_easy_setopt(curl, CURLOPT_ERRORBUFFER, curlerr);
     curl_easy_setopt(curl, CURLOPT_ACCEPT_ENCODING, "");   /* allow gzip */
     http_apply_tls(curl);
-    if (http_set_url(curl, url) != 0) {
-        set_err(err, errsz, "out of memory");
-        curl_easy_cleanup(curl);
-        return -1;
-    }
-
     http_log_env_once();
     http_log("GET %s", url ? url : "(null)");
+    if (http_set_url(curl, url, &headers) != 0) {
+        set_err(err, errsz, "out of memory");
+        curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
+        return -1;
+    }
 
     int offline = 0, hops = 0, moved = 0;
     CURLcode rc;
     do {
         membuf_reset(&m);
         rc = http_perform_retry(curl, membuf_reset, &m, &offline);
-        moved = rc == CURLE_OK ? http_follow_redirect(curl, &hops, err, errsz) : 0;
+        moved = rc == CURLE_OK ? http_follow_redirect(curl, &headers, &hops, err, errsz) : 0;
         if (moved > 0) http_log("  redirect %d", hops);
     } while (moved > 0);
     if (moved < 0) {
         http_log("  redirect refused");
         free(m.data);
         curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
         return -1;
     }
     long status = 0;
@@ -318,6 +337,7 @@ int http_get_mem(const char *url, char **out_buf, size_t *out_len,
         }
         free(m.data);
         curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
         return -1;
     }
     if (final_url && (status < 400 || status == 401)) {
@@ -331,10 +351,12 @@ int http_get_mem(const char *url, char **out_buf, size_t *out_len,
         set_err(err, errsz, msg);
         free(m.data);
         curl_easy_cleanup(curl);
+        curl_slist_free_all(headers);
         return status == 401 ? HTTP_NEED_LOGIN : -1;
     }
 
     curl_easy_cleanup(curl);
+    curl_slist_free_all(headers);
 
     if (!m.data) {
         /* Empty but successful response. */
