@@ -155,10 +155,12 @@ struct curl_slist { char *data; struct curl_slist *next; };
 struct curl_slist *curl_slist_append(struct curl_slist *, const char *);
 void curl_slist_free_all(struct curl_slist *);
 #define CURLAUTH_BASIC (1UL << 0)
+#define CURLAUTH_DIGEST (1UL << 1)
 #define CURLINFO_RESPONSE_CODE 100
 #define CURLINFO_EFFECTIVE_URL 101
 #define CURLINFO_REDIRECT_URL 102
 #define CURLINFO_CONTENT_TYPE 103
+#define CURLINFO_HTTPAUTH_AVAIL 104
 #define CURLVERSION_NOW 0
 #define CURL_VERSION_SSL (1<<2)
 typedef struct {
