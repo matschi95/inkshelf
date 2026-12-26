@@ -14,7 +14,10 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <ctype.h>
+#include <dirent.h>
 #include <dlfcn.h>
+#include <errno.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -159,51 +162,90 @@ static int nss_load(void)
     return state = 1;
 }
 
-/* The temporary database holds the private key, so it goes when the app does. */
+/* The temporary databases hold private keys, so they go when the app does. Every
+ * import gets a database of its own, "<g_db_dir>/<n>": within one, NSS would
+ * keep the old nickname of a certificate it already knows, or of one with the
+ * same subject. */
+#define DB_DIR_PREFIX "inkshelf-nss-"
 static char g_db_dir[64];
+static int g_db_count;
 static pid_t g_db_owner;
 
-static void nss_remove_db(void)
+static void remove_db_dir(const char *dir, int count)
 {
-    static const char *const files[] = { "cert9.db", "key4.db", "pkcs11.txt" };
-    if (!g_db_dir[0] || getpid() != g_db_owner) return;
-    for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
-        char p[96];
-        snprintf(p, sizeof p, "%s/%s", g_db_dir, files[i]);
-        unlink(p);
+    static const char *const files[] = { "cert9.db", "key4.db", "pkcs11.txt",
+                                         "cert9.db-journal", "key4.db-journal" };
+    char p[128];
+    for (int n = 0; n < count; n++) {
+        for (size_t i = 0; i < sizeof files / sizeof files[0]; i++) {
+            snprintf(p, sizeof p, "%s/%d/%s", dir, n, files[i]);
+            unlink(p);
+        }
+        snprintf(p, sizeof p, "%s/%d", dir, n);
+        if (rmdir(p) != 0 && errno == ENOENT) break;
     }
-    rmdir(g_db_dir);
+    rmdir(dir);
+}
+
+static void nss_remove_dbs(void)
+{
+    if (!g_db_dir[0] || getpid() != g_db_owner) return;
+    remove_db_dir(g_db_dir, g_db_count);
     g_db_dir[0] = '\0';
 }
 
-static void *nss_slot(void)
+/* Remove what an inkshelf that crashed or was killed left behind. The name has
+ * the process id, so a running one is left alone. */
+static void remove_stale_dbs(void)
 {
-    static void *slot;
-    if (slot) return slot;
+    DIR *d = opendir("/tmp");
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        int pid = 0;
+        if (sscanf(e->d_name, DB_DIR_PREFIX "%d-", &pid) != 1 || pid <= 0) continue;
+        if (kill(pid, 0) == 0 || errno != ESRCH) continue;
+        char dir[64];
+        int n = snprintf(dir, sizeof dir, "/tmp/%.50s", e->d_name);
+        struct stat st;
+        if (n < (int)sizeof dir && lstat(dir, &st) == 0 && S_ISDIR(st.st_mode) &&
+            st.st_uid == getuid())
+            remove_db_dir(dir, 1000);
+    }
+    closedir(d);
+}
+
+/* Open a new, empty database and return its slot. Its certificates are called
+ * "inkshelf<*id>:<name>". */
+static void *nss_new_db(int *id)
+{
+    static int ready;
     if (!nss.IsInitialized() && nss.NoDB_Init(NULL) != 0) return NULL;
-
-    char dir[] = "/tmp/inkshelf-nss-XXXXXX";    /* mkdtemp: owner-only */
-    if (!mkdtemp(dir)) return NULL;
-    snprintf(g_db_dir, sizeof g_db_dir, "%s", dir);
-    g_db_owner = getpid();
-    static int at_exit;
-    if (!at_exit) at_exit = atexit(nss_remove_db) == 0;
-
-    char spec[160];
-    snprintf(spec, sizeof spec,
-             "configDir='sql:%s' tokenDescription='inkshelf'", dir);
-    void *s = nss.OpenUserDB(spec);
-    if (!s || (nss.NeedUserInit(s) && nss.InitPin(s, "", "") != 0)) {
-        nss_remove_db();        /* the next try makes a new one */
-        return NULL;
+    if (!ready) {
+        remove_stale_dbs();
+        char dir[sizeof g_db_dir];
+        snprintf(dir, sizeof dir, "/tmp/" DB_DIR_PREFIX "%d-XXXXXX", (int)getpid());
+        if (!mkdtemp(dir)) return NULL;             /* owner-only */
+        strcpy(g_db_dir, dir);
+        g_db_owner = getpid();
+        atexit(nss_remove_dbs);
+        /* Decryption is off by default. The CIPHER_FAMILYID_PKCS12 suites: RC2,
+         * RC4, DES, 3DES, and AES with 128, 192 and 256 bits. */
+        static const long suites[] = { 001, 002, 011, 012, 021, 022, 031, 032, 033 };
+        for (size_t i = 0; i < sizeof suites / sizeof suites[0]; i++)
+            nss.EnableCipher(0x20000L | suites[i], 1);
+        ready = 1;
     }
 
-    /* Decryption is off by default. The CIPHER_FAMILYID_PKCS12 suites: RC2,
-     * RC4, DES, 3DES, and AES with 128, 192 and 256 bits. */
-    static const long suites[] = { 001, 002, 011, 012, 021, 022, 031, 032, 033 };
-    for (size_t i = 0; i < sizeof suites / sizeof suites[0]; i++)
-        nss.EnableCipher(0x20000L | suites[i], 1);
-    return slot = s;
+    char dir[96], spec[192];
+    snprintf(dir, sizeof dir, "%s/%d", g_db_dir, g_db_count);
+    if (mkdir(dir, 0700) != 0) return NULL;
+    *id = g_db_count++;
+    snprintf(spec, sizeof spec,
+             "configDir='sql:%s' tokenDescription='inkshelf%d'", dir, *id);
+    void *s = nss.OpenUserDB(spec);
+    if (!s || (nss.NeedUserInit(s) && nss.InitPin(s, "", "") != 0)) return NULL;
+    return s;
 }
 
 /* PKCS#12 wants the password as big-endian UTF-16 with a terminating zero. */
@@ -229,18 +271,16 @@ static int utf16be(const char *s, unsigned char *out, size_t cap)
     }
 }
 
-typedef struct { int id, count; } nss_names;
-
 /* Give every certificate in the file (its own and any CAs) a unique name. */
 static int nss_rename(const void *cert, const nss_item *def, nss_item **out, void *arg)
 {
     (void)cert; (void)def;
-    nss_names *names = arg;
+    int *count = arg;
     char name[32];
-    int n = snprintf(name, sizeof name, "cert-%d-%d", names->id, names->count);
+    int n = snprintf(name, sizeof name, "cert-%d", *count);
     if (!(*out = nss.AllocItem(NULL, NULL, (unsigned)n + 1))) return -1;
     memcpy((*out)->data, name, (size_t)n + 1);
-    names->count++;
+    ++*count;
     return 0;
 }
 
@@ -266,12 +306,12 @@ static unsigned char *read_file(const char *path, size_t *len)
 static int nss_import(const char *path, const char *pass, char *nick, size_t nicksz,
                       char *err, size_t errsz)
 {
-    static int next_id;
     if (nss_load() != 1) {
         snprintf(err, errsz, "This firmware cannot use client certificates");
         return -1;
     }
-    void *slot = nss_slot();
+    int db = 0, count = 0;
+    void *slot = nss_new_db(&db);
     if (!slot) {
         snprintf(err, errsz, "Cannot create a certificate database in /tmp");
         return -1;
@@ -282,13 +322,12 @@ static int nss_import(const char *path, const char *pass, char *nick, size_t nic
     unsigned char *data = read_file(path, &len);
 
     nss_item pwitem = { 0, pw, pwlen > 0 ? (unsigned)pwlen : 0 };
-    nss_names names = { next_id++, 0 };
     void *ctx = data && pwlen > 0
         ? nss.Start(&pwitem, slot, NULL, NULL, NULL, NULL, NULL, NULL) : NULL;
     const char *problem = NULL;
     if (!ctx || nss.Update(ctx, data, (unsigned long)len) != 0 || nss.Verify(ctx) != 0)
         problem = "Client certificate: wrong password or damaged .p12 file";
-    else if (nss.Rename(ctx, nss_rename, &names) != 0 ||
+    else if (nss.Rename(ctx, nss_rename, &count) != 0 ||
              nss.Validate(ctx, nss_collision) != 0 || nss.Import(ctx) != 0)
         /* The password was right. NSS 3.30 cannot import keys encrypted the way
          * OpenSSL 3 does it by default. */
@@ -303,8 +342,8 @@ static int nss_import(const char *path, const char *pass, char *nick, size_t nic
         return -1;
     }
 
-    for (int i = 0; i < names.count; i++) {
-        snprintf(nick, nicksz, "inkshelf:cert-%d-%d", names.id, i);
+    for (int i = 0; i < count; i++) {
+        snprintf(nick, nicksz, "inkshelf%d:cert-%d", db, i);
         void *cert = nss.FindCert(nick, NULL);
         void *key = cert ? nss.FindKey(cert, NULL) : NULL;
         if (key) nss.FreeKey(key);
@@ -354,16 +393,23 @@ int client_cert_apply(CURL *curl, const char *url, char *err, size_t errsz)
     curl_easy_setopt(curl, CURLOPT_SSLCERT, NULL);
     curl_easy_setopt(curl, CURLOPT_SSLCERTTYPE, NULL);
     curl_easy_setopt(curl, CURLOPT_KEYPASSWD, NULL);
-    if (strncasecmp(url, "https://", 8) != 0 || client_cert_get(url, path, pass) != 0)
+    curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
+    int is_nss = v && v->ssl_version && strncmp(v->ssl_version, "NSS", 3) == 0;
+    if (strncasecmp(url, "https://", 8) != 0) return 0;
+    if (client_cert_get(url, path, pass) != 0) {
+        /* Without a name, NSS offers any certificate that it has imported and
+         * the server would accept. With one that does not exist it offers none. */
+        if (is_nss && g_db_count > 0)
+            curl_easy_setopt(curl, CURLOPT_SSLCERT, "inkshelf:none");
         return 0;
+    }
 
     if (access(path, R_OK) != 0) {
         const char *name = strrchr(path, '/');
         snprintf(err, errsz, "Client certificate not found: %.80s", name ? name + 1 : path);
         return -1;
     }
-    curl_version_info_data *v = curl_version_info(CURLVERSION_NOW);
-    if (v && v->ssl_version && strncmp(v->ssl_version, "NSS", 3) == 0) {
+    if (is_nss) {
         if (nss_nickname(path, pass, nick, sizeof nick, err, errsz) != 0) return -1;
         curl_easy_setopt(curl, CURLOPT_SSLCERT, nick);
     } else {
